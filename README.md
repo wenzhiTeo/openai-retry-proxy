@@ -1,5 +1,7 @@
 # openai-retry-proxy
 
+> **Summary:** Zero-dependency local HTTP/SSE proxy for OpenAI-compatible APIs that absorbs HTTP 429 rate limits via automatic exponential-backoff retries before streaming starts, keeping long-running AI coding sessions uninterrupted.
+
 OpenAI 兼容 API 的限流重试代理。任何客户端都适用——夹在客户端与上游模型 API 之间, 正常时只是透传; 上游限流 (429) 时代理自己指数退避重试, **客户端永远只看到最终的成功响应**, 任务不中断, 等价于无限自动重试。典型场景: 配合 CodeBuddy, 避免写代码中途因上游限流被停。
 
 ## 原理
@@ -20,7 +22,7 @@ OpenAI 兼容 API 的限流重试代理。任何客户端都适用——夹在�
 ### 1. 配置
 
 ```bash
-cd "/Users/hanshen/Documents/code_folder_personal/local tools/openai-retry-proxy"
+cd ~/openai-retry-proxy
 cp config.example.json config.json
 ```
 
@@ -81,7 +83,7 @@ cp config.example.json config.json
 ## 后台常驻
 
 ```bash
-nohup node "/Users/hanshen/Documents/code_folder_personal/local tools/openai-retry-proxy/server.js" \
+nohup node ~/openai-retry-proxy/server.js \
   > ~/openai-retry-proxy.log 2>&1 &
 ```
 
