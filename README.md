@@ -1,42 +1,107 @@
+<div align="center">
+
 # openai-retry-proxy
 
-> **Summary:** Zero-dependency local HTTP/SSE proxy for OpenAI-compatible APIs that absorbs HTTP 429 rate limits via automatic exponential-backoff retries before streaming starts, keeping long-running AI coding sessions uninterrupted.
+**Zero-dependency local HTTP/SSE proxy for OpenAI-compatible APIs** that absorbs upstream HTTP `429` rate limits via automatic jittered exponential-backoff retries before streaming begins — keeping long-running AI coding sessions uninterrupted.
 
-OpenAI 兼容 API 的限流重试代理。任何客户端都适用——夹在客户端与上游模型 API 之间, 正常时只是透传; 上游限流 (429) 时代理自己指数退避重试, **客户端永远只看到最终的成功响应**, 任务不中断, 等价于无限自动重试。典型场景: 配合 CodeBuddy, 避免写代码中途因上游限流被停。
+[English](README.md) · [中文文档](README-zh.md)
 
-## 原理
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square&logo=node.js&logoColor=white)](#quick-start)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-15803d?style=flat-square)](#why-openai-retry-proxy)
+[![Protocol](https://img.shields.io/badge/HTTP%20%2F%20SSE-Streaming-2563eb?style=flat-square)](#how-it-works)
+[![License](https://img.shields.io/github/license/wenzhiTeo/openai-retry-proxy?style=flat-square)](LICENSE)
 
+</div>
+
+---
+
+## Why openai-retry-proxy?
+
+Many AI coding assistants (such as CodeBuddy, Cursor, or custom CLI agents) abort an entire multi-step task when the upstream OpenAI-compatible API momentarily returns `429 Too Many Requests`.
+
+`openai-retry-proxy` sits transparently on `127.0.0.1:8787` between your client and the real endpoint:
+
+- **Zero third-party dependencies**: Pure Node.js standard library (`http`, `https`, `fs`, `path`, `url`) in ~210 lines of auditable JavaScript.
+- **Transparent `429` absorption**: Retries automatically with jittered exponential backoff (`min(base * 2^n, max) + rand(0..1000ms)`) while holding the client connection cleanly until the first `200` arrives.
+- **Stutter-free SSE streaming**: Disables Nagle's algorithm (`setNoDelay(true)`) on both client and upstream sockets and reuses upstream TLS connections via `http.Agent({ keepAlive: true, maxSockets: 16 })`.
+- **Fail-fast on non-rate-limit errors**: Immediately passes through `400`/`401`/`404`/`5xx` responses without futile retries; returns `504` on upstream connect/TTFB timeout and `502` if `max_retry_ms` is exhausted.
+- **Zero credential storage**: Forwards your client's `Authorization: Bearer ...` header untouched; the proxy never stores API keys.
+
+---
+
+## How It Works
+
+```mermaid
+sequenceDiagram
+    participant C as Client (CodeBuddy / CLI / IDE)
+    participant P as openai-retry-proxy (127.0.0.1:8787)
+    participant U as Upstream OpenAI-Compatible API
+
+    C->>P: POST /v1/chat/completions
+    loop While upstream returns 429 (up to max_retry_ms)
+        P->>U: Forward request + Authorization header
+        U-->>P: HTTP 429 Too Many Requests
+        Note over P: Discard body, sleep jittered exponential backoff
+    end
+    P->>U: Retry request
+    alt Upstream returns 200 OK
+        U-->>P: 200 + SSE token stream
+        P-->>C: Pipe 200 + SSE stream directly (TCP_NODELAY)
+    else Non-429 error (400 / 401 / 404 / 5xx)
+        U-->>P: Error status + body
+        P-->>C: Pass through verbatim without retry
+    end
 ```
-客户端(CodeBuddy 等) → openai-retry-proxy(127.0.0.1:8787) → 上游真实模型 API
-                          ↑
-                   429? 代理自己退避重试, 不返回给客户端
-                   200 + 流? 原样 SSE 转发给客户端
+
+### Example Proxy Logs
+
+```text
+[openai-retry-proxy] listening http://127.0.0.1:8787
+[openai-retry-proxy] upstream: https://api.example.com/v1/chat/completions
+[openai-retry-proxy] attempt 0 上游 429 限流, 2s 后重试
+[openai-retry-proxy] attempt 1 上游 429 限流, 3s 后重试
+[openai-retry-proxy] 流式转发完成 (attempt 2, 6420ms)
 ```
 
-客户端不参与重试, 只看到 200 + 合法 SSE 流。重试逻辑全在代理里。
+---
 
-## 用法
+## Quick Start
 
-以下以 CodeBuddy 为例; 其他 OpenAI 兼容客户端同理——只要能把请求 url 指向代理即可。
-
-### 1. 配置
+### 1. Clone & Configure
 
 ```bash
+git clone https://github.com/wenzhiTeo/openai-retry-proxy.git ~/openai-retry-proxy
 cd ~/openai-retry-proxy
 cp config.example.json config.json
 ```
 
-编辑 `config.json`, 把 `upstream_url` 换成你真实接入的模型 endpoint (OpenAI 兼容, 以 `/chat/completions` 结尾)。`config.json` 在 `.gitignore` 里, 不会提交。
+Edit `config.json` and set `upstream_url` to your real OpenAI-compatible `/chat/completions` endpoint (`config.json` is gitignored):
 
-### 2. 启动代理
+```json
+{
+  "upstream_url": "https://api.example.com/v1/chat/completions",
+  "port": 8787,
+  "host": "127.0.0.1",
+  "max_retry_ms": 1800000,
+  "base_backoff_ms": 1000,
+  "max_backoff_ms": 5000,
+  "first_byte_timeout_ms": 600000
+}
+```
+
+### 2. Start the Proxy
 
 ```bash
 ./start.sh
+# Or override any setting inline via environment variables:
+PORT=9999 UPSTREAM_URL="https://api.example.com/v1/chat/completions" ./start.sh
 ```
 
-### 3. 配置 models.json
+### 3. Point Your Client to the Local Proxy
 
-编辑 `~/.codebuddy/models.json` (没有就新建):
+Any OpenAI-compatible client works — simply point its chat completions URL to `http://127.0.0.1:8787/v1/chat/completions`:
+
+**Example — CodeBuddy (`~/.codebuddy/models.json`)**:
 
 ```json
 {
@@ -45,7 +110,7 @@ cp config.example.json config.json
       "id": "gpt-4o",
       "name": "GPT-4o (via openai-retry-proxy)",
       "vendor": "openai",
-      "apiKey": "sk-你的真实key",
+      "apiKey": "sk-your-real-key",
       "url": "http://127.0.0.1:8787/v1/chat/completions",
       "supportsToolCall": true,
       "supportsImages": true,
@@ -57,34 +122,51 @@ cp config.example.json config.json
 }
 ```
 
-`apiKey` 写真实 key — CodeBuddy 会以 `Authorization: Bearer xxx` 头传给代理, 代理透传给上游。代理本身不存 key。
+**Example — `curl` sanity test**:
 
-### 4. 在 CodeBuddy 选这个模型, 正常用
+```bash
+curl -N http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer sk-your-real-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"Hello"}]}'
+```
 
-## 配置
+---
 
-所有参数都在 `config.json` (复制自 `config.example.json`)。也可用环境变量临时覆盖单个字段, 优先级: 环境变量 > config.json > 内置默认值。
+## Configuration
 
-| config.json 字段 | 环境变量 | 默认 | 说明 |
-|------|------|------|------|
-| `upstream_url` | `UPSTREAM_URL` | 必填 | 上游真实 endpoint |
-| `port` | `PORT` | 8787 | 代理监听端口 |
-| `host` | `HOST` | 127.0.0.1 | 代理监听地址 |
-| `max_retry_ms` | `MAX_RETRY_MS` | 1800000 | 单请求限流兜底上限 (30 分钟), 超了放 502 让你手动重试 |
-| `base_backoff_ms` | `BASE_BACKOFF_MS` | 1000 | 首次退避 |
-| `max_backoff_ms` | `MAX_BACKOFF_MS` | 5000 | 单次退避上限 |
-| `first_byte_timeout_ms` | `FIRST_BYTE_TIMEOUT_MS` | 600000 | 等上游首字节超时 (10 分钟) |
+Precedence: **Environment Variable > `config.json` > Built-in Default**.
 
-## 重要限制
+| `config.json` Key | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `upstream_url` | `UPSTREAM_URL` | *(required)* | Target OpenAI-compatible `/chat/completions` endpoint |
+| `port` | `PORT` | `8787` | Local listening port |
+| `host` | `HOST` | `127.0.0.1` | Local bind address |
+| `max_retry_ms` | `MAX_RETRY_MS` | `1800000` (30 min) | Max cumulative retry duration before returning `502` |
+| `base_backoff_ms` | `BASE_BACKOFF_MS` | `1000` (1 s) | Initial exponential backoff delay |
+| `max_backoff_ms` | `MAX_BACKOFF_MS` | `5000` (5 s) | Per-attempt backoff ceiling (+ up to 1s random jitter) |
+| `first_byte_timeout_ms` | `FIRST_BYTE_TIMEOUT_MS` | `600000` (10 min) | Timeout waiting for upstream response headers (`504` on expiry) |
 
-- **流式中途断了不能重试**。重试只在首个 chunk 之前做 — 上游 429 时还没开始给客户端发数据, 代理可以反复重试; 一旦开始转发 SSE, 中途上游断流就只能让流断掉。这是流式协议固有限制, 没法绕。好在限流几乎都挡在首 chunk 之前。
-- **总等待上限 30 分钟** (`max_retry_ms`)。超过后放 502 给客户端, 任务中断, 手动点一次重试即可。设这个上限是因为客户端自己有请求超时, 代理无限等会被客户端先超时。
+---
 
-## 后台常驻
+## Known Limitations
+
+- **No mid-stream retries**: Retries happen only before the first SSE chunk is forwarded. Once HTTP `200` streaming starts, an upstream mid-stream drop cannot be seamlessly resumed (inherent to SSE). In practice, rate limits occur before the first byte.
+- **30-minute retry budget (`max_retry_ms`)**: Prevents hanging indefinitely past client-side HTTP timeouts; returns a clear `502` JSON error when exceeded.
+
+---
+
+## Running in the Background
 
 ```bash
 nohup node ~/openai-retry-proxy/server.js \
   > ~/openai-retry-proxy.log 2>&1 &
 ```
 
-日志看 `~/openai-retry-proxy.log`。
+Tail logs with `tail -f ~/openai-retry-proxy.log`.
+
+---
+
+## License
+
+[MIT](LICENSE)
